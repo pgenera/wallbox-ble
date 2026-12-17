@@ -59,19 +59,10 @@ class EcoSmartSwitch(WallboxBleEntity, SwitchEntity):
 
     @property
     def is_on(self) -> bool | None:
-        s = self.coordinator.state
-        if s.eco_mode is None:
-            return None
-        return s.eco_mode != 0
+        return self.coordinator.state.eco_active
 
     async def _set(self, enabled: bool) -> None:
-        s = self.coordinator.state
-        mode = s.eco_mode if (s.eco_mode and s.eco_mode != 0) else 1
-        target_mode = mode if enabled else 0
-        await self.coordinator.async_send(
-            "s_ecos",
-            {"esm": target_mode, "ese": 1 if enabled else 0, "esp": s.eco_percent or 100},
-        )
+        await self.coordinator.async_set_eco(enabled=enabled)
 
     async def async_turn_on(self, **_: Any) -> None:
         await self._set(True)

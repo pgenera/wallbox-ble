@@ -22,6 +22,7 @@ from .const import (
     CONF_INTERVAL_CHARGING,
     CONF_INTERVAL_CONNECTED,
     CONF_INTERVAL_IDLE,
+    CONF_ECO_ZERO_IS_MIXED,
     CONF_NOTIFY_CHAR_UUID,
     CONF_PIN,
     CONF_SERVICE_UUID,
@@ -184,6 +185,9 @@ class WallboxBleOptionsFlow(OptionsFlow):
                 vol.Optional(
                     CONF_WRITE_CHAR_UUID, default=opts.get(CONF_WRITE_CHAR_UUID, "")
                 ): str,
+                vol.Optional(
+                    CONF_ECO_ZERO_IS_MIXED, default=opts.get(CONF_ECO_ZERO_IS_MIXED, False)
+                ): bool,
                 vol.Optional(
                     CONF_NOTIFY_CHAR_UUID, default=opts.get(CONF_NOTIFY_CHAR_UUID, "")
                 ): str,

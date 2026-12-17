@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
@@ -12,12 +13,15 @@ from bleak.exc import BleakError
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from bleak_retry_connector import close_stale_connections, establish_connection
 
 from .bapi import (
+    ECO_MODE_ECO_SMART,
+    ECO_MODE_FULL_GREEN,
+    ECO_MODE_OFF,
     GattLayout,
     is_car_connected,
     is_charging,
@@ -34,6 +38,7 @@ from .const import (
     CONF_INTERVAL_CHARGING,
     CONF_INTERVAL_CONNECTED,
     CONF_INTERVAL_IDLE,
+    CONF_ECO_ZERO_IS_MIXED,
     CONF_NOTIFY_CHAR_UUID,
     CONF_PIN,
     CONF_SERVICE_UUID,
@@ -71,6 +76,8 @@ _READBACK_FOR_WRITE: dict[str, str | None] = {
     "s_tzn": "g_tzn",
     "set_pin": None,
 }
+
+_ECO_CHECK_DELAYS = (0, 0.4, 1.0)
 
 
 @dataclass
@@ -114,6 +121,7 @@ class WallboxState:
     eco_mode: int | None = None
     eco_percent: int | None = None
     eco_enabled: bool | None = None
+    eco_zero_is_mixed: bool = False
     power_sharing_dynamic: bool | None = None
     phase_switch_enabled: bool | None = None
     timezone: str | None = None
@@ -122,6 +130,25 @@ class WallboxState:
     halo_time_s: int | None = None
 
     extra: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def eco_active(self) -> bool | None:
+        if self.eco_enabled is not None:
+            return self.eco_enabled
+        if self.eco_mode is None or self.eco_zero_is_mixed:
+            return None
+        return self.eco_mode != ECO_MODE_OFF
+
+    @property
+    def eco_selection(self) -> int | None:
+        """Translate the saved wire mode to the option currently in effect."""
+        if self.eco_active is False:
+            return ECO_MODE_OFF
+        if self.eco_active is None:
+            return None
+        if self.eco_zero_is_mixed and self.eco_mode == 0:
+            return ECO_MODE_ECO_SMART
+        return self.eco_mode or None
 
     @property
     def is_charging(self) -> bool:
@@ -137,6 +164,9 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.entry = entry
+        # The transport lock only covers one request. Keep a complete command
+        # and its readback together, including multi-step operations.
+        self._command_lock = asyncio.Lock()
         self.address: str = entry.unique_id or entry.data["address"]
         opts = entry.options
         self._pin: str = opts.get(CONF_PIN, entry.data.get(CONF_PIN, "")) or ""
@@ -156,6 +186,7 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
         self.client: WallboxBleClient | None = None
         self._released = False  # True when the user has released the BLE link (phone-app mode)
         self._consecutive_failures = 0  # tolerate brief drops without flapping entities
+        self.state.eco_zero_is_mixed = opts.get(CONF_ECO_ZERO_IS_MIXED, False)
         self._last_settings_refresh = 0.0  # monotonic timestamp of last full settings sweep
         self._pending_readbacks: set[str] = set()  # settings to re-read after writes
 
@@ -196,6 +227,11 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
         await self.async_request_refresh()
 
     async def async_send(self, met: str, par: Any = None) -> dict:
+        """Serialize ordinary writes with other coordinator operations."""
+        async with self._command_lock:
+            return await self._async_send_locked(met, par)
+
+    async def _async_send_locked(self, met: str, par: Any = None) -> dict:
         """Send a write and read back the affected state inline so the UI
         reflects the change within ~1 BLE round-trip (no debounce wait)."""
         if self._released:
@@ -235,9 +271,113 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
         self.async_update_listeners()
         return resp
 
+    async def async_set_eco(
+        self,
+        *,
+        enabled: bool | None = None,
+        selection: int | None = None,
+        percent: int | None = None,
+    ) -> None:
+        """Keep the read, both potential writes and their verification together."""
+        async with self._command_lock:
+            if self.released:
+                raise HomeAssistantError("BLE link is released")
+            client = await self._ensure_connected()
+            try:
+                await self._read_eco(client)
+                target = self._eco_target(enabled, selection, percent)
+                if (
+                    self.state.eco_zero_is_mixed and self.state.eco_active and not target["ese"]
+                    and self.state.eco_mode == ECO_MODE_FULL_GREEN
+                ):
+                    # This variant ignores a simultaneous mode change and disable.
+                    # If the intermediate ack is lost, still finish switching off.
+                    await self._write_eco(client, {**target, "esm": 0, "ese": 1})
+                await self._write_eco(client, target)
+                for delay in _ECO_CHECK_DELAYS:
+                    if delay:
+                        await asyncio.sleep(delay)
+                    await self._read_eco(client)
+                    # Disabled chargers may report their previous saved mode.
+                    if (
+                        self.state.eco_active == bool(target["ese"])
+                        and (not target["ese"] or self.state.eco_mode == target["esm"])
+                        and (percent is None or self.state.eco_percent == percent)
+                    ):
+                        self._pending_readbacks.discard("g_ecos")
+                        return
+                self._pending_readbacks.add("g_ecos")
+                raise HomeAssistantError("Eco Smart change unconfirmed after readback")
+            except WallboxAuthError as exc:
+                raise ConfigEntryAuthFailed(str(exc)) from exc
+            except (WallboxProtocolError, BleakError, TimeoutError) as exc:
+                self._pending_readbacks.add("g_ecos")
+                raise HomeAssistantError("Eco Smart change unconfirmed") from exc
+            finally:
+                self.async_update_listeners()
+
+    def _eco_target(
+        self, enabled: bool | None, selection: int | None, percent: int | None
+    ) -> dict[str, int]:
+        s = self.state
+        mode = s.eco_mode
+        if selection is not None:
+            enabled = selection != ECO_MODE_OFF
+            mode = 0 if s.eco_zero_is_mixed and selection == ECO_MODE_ECO_SMART else selection
+        elif enabled is None:
+            enabled = s.eco_active
+        elif not enabled:
+            mode = ECO_MODE_OFF
+        elif not s.eco_zero_is_mixed and not mode:
+            mode = ECO_MODE_FULL_GREEN
+        if percent is None:
+            percent = s.eco_percent
+        if enabled is None or mode is None or percent is None or not 0 <= percent <= 100:
+            raise HomeAssistantError("Invalid Eco Smart target")
+        return {"esm": mode, "ese": int(enabled), "esp": percent}
+
+    def _check_eco_client(self, client: WallboxBleClient) -> None:
+        if self.released or client is not self.client or not client.is_connected:
+            raise HomeAssistantError("BLE connection changed during Eco Smart command")
+
+    async def _read_eco(self, client: WallboxBleClient) -> None:
+        self._check_eco_client(client)
+        raw = await client.read("g_ecos")
+        self._check_eco_client(client)
+        mixed = self.state.eco_zero_is_mixed
+        if not mixed and isinstance(raw, dict):
+            # Legacy replies can encode integer fields as decimal strings.
+            raw = {
+                k: _to_int(v) if isinstance(v, str) else v for k, v in raw.items()
+            }
+        if (
+            not isinstance(raw, dict)
+            or ((mixed or "ese" in raw) and raw.get("ese") not in (0, 1))
+            or type(raw.get("esm")) is not int
+            or raw["esm"] not in ((0, 1) if mixed else (0, 1, 2))
+            or type(raw.get("esp")) is not int
+            or not 0 <= raw["esp"] <= 100
+        ):
+            self._pending_readbacks.add("g_ecos")
+            raise HomeAssistantError("Incomplete or unexpected Eco Smart settings")
+        _apply_g_ecos(self.state, raw)
+
+    async def _write_eco(self, client: WallboxBleClient, payload: dict[str, int]) -> None:
+        self._check_eco_client(client)
+        try:
+            await client.send("s_ecos", payload)
+        except (BleakError, TimeoutError):
+            # An ambiguous ack is resolved by reading the final state, never by
+            # repeating the same setting write here.
+            self._check_eco_client(client)
+
     # -- update loop -------------------------------------------------------
 
     async def _async_update_data(self) -> WallboxState:
+        async with self._command_lock:
+            return await self._update_locked()
+
+    async def _update_locked(self) -> WallboxState:
         if self._released:
             # User has released the link for phone-app access; stay quiet.
             self.state.connected = False
@@ -493,9 +633,8 @@ def _apply_g_ecos(s: WallboxState, r: Any) -> None:
     esp = _to_int(r.get("esp"))
     if esp is not None:
         s.eco_percent = esp
-    ese = r.get("ese")
-    if ese is not None:
-        s.eco_enabled = bool(int(ese))
+    ese = _to_int(r.get("ese"))
+    s.eco_enabled = bool(ese) if ese is not None else None
 
 
 def _apply_g_psh(s: WallboxState, r: Any) -> None:
