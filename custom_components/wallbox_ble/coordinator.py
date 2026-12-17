@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
+from asyncio import Lock
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
@@ -12,12 +13,15 @@ from bleak.exc import BleakError
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from bleak_retry_connector import close_stale_connections, establish_connection
 
 from .bapi import (
+    ECO_MODE_ECO_SMART,
+    ECO_MODE_FULL_GREEN,
+    ECO_MODE_OFF,
     GattLayout,
     is_car_connected,
     is_charging,
@@ -34,6 +38,7 @@ from .const import (
     CONF_INTERVAL_CHARGING,
     CONF_INTERVAL_CONNECTED,
     CONF_INTERVAL_IDLE,
+    CONF_ECO_ZERO_IS_MIXED,
     CONF_NOTIFY_CHAR_UUID,
     CONF_PIN,
     CONF_SERVICE_UUID,
@@ -114,6 +119,7 @@ class WallboxState:
     eco_mode: int | None = None
     eco_percent: int | None = None
     eco_enabled: bool | None = None
+    eco_zero_is_mixed: bool = False
     power_sharing_dynamic: bool | None = None
     phase_switch_enabled: bool | None = None
     timezone: str | None = None
@@ -122,6 +128,25 @@ class WallboxState:
     halo_time_s: int | None = None
 
     extra: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def eco_active(self) -> bool | None:
+        if self.eco_enabled is not None:
+            return self.eco_enabled
+        if self.eco_mode is None or self.eco_zero_is_mixed:
+            return None
+        return self.eco_mode != ECO_MODE_OFF
+
+    @property
+    def eco_selection(self) -> int | None:
+        """Translate the saved wire mode to the option currently in effect."""
+        if self.eco_active is False:
+            return ECO_MODE_OFF
+        if self.eco_active is None:
+            return None
+        if self.eco_zero_is_mixed and self.eco_mode == 0:
+            return ECO_MODE_ECO_SMART
+        return self.eco_mode or None
 
     @property
     def is_charging(self) -> bool:
@@ -156,6 +181,8 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
         self.client: WallboxBleClient | None = None
         self._released = False  # True when the user has released the BLE link (phone-app mode)
         self._consecutive_failures = 0  # tolerate brief drops without flapping entities
+        self.state.eco_zero_is_mixed = opts.get(CONF_ECO_ZERO_IS_MIXED, False)
+        self._eco_lock = Lock()
         self._last_settings_refresh = 0.0  # monotonic timestamp of last full settings sweep
         self._pending_readbacks: set[str] = set()  # settings to re-read after writes
 
@@ -234,6 +261,58 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
 
         self.async_update_listeners()
         return resp
+
+    async def async_set_eco(
+        self, *, enabled: bool | None = None, selection: int | None = None,
+        percent: int | None = None,
+    ) -> None:
+        """Keep the saved mode separate from the enable bit across all three controls."""
+        async with self._eco_lock:
+            s = self.state
+            if s.eco_zero_is_mixed:
+                # A stale enabled bit could otherwise activate a disabled charger
+                # during the intermediate mode change.
+                if self.released:
+                    raise HomeAssistantError("BLE link is released")
+                client = await self._ensure_connected()
+                raw = await client.read("g_ecos")
+                if (
+                    not isinstance(raw, dict)
+                    or raw.get("ese") not in (0, 1)
+                    or raw.get("esm") not in (0, 1)
+                    or type(raw.get("esp")) is not int
+                    or not 0 <= raw["esp"] <= 100
+                ):
+                    raise HomeAssistantError("Incomplete or unexpected Eco Smart settings")
+                _apply_g_ecos(s, raw)
+
+            mode = s.eco_mode
+            if selection is not None:
+                enabled = selection != ECO_MODE_OFF
+                mode = 0 if s.eco_zero_is_mixed and selection == ECO_MODE_ECO_SMART else selection
+            elif enabled is None:
+                enabled = s.eco_active
+            elif not enabled:
+                mode = ECO_MODE_OFF
+            elif not s.eco_zero_is_mixed and not mode:
+                mode = ECO_MODE_FULL_GREEN
+            if enabled is None or mode is None:
+                raise HomeAssistantError("Eco Smart settings are unknown")
+            if percent is None:
+                percent = s.eco_percent if s.eco_percent is not None else 100
+            target = {"esm": mode, "ese": int(enabled), "esp": percent}
+            if (
+                s.eco_zero_is_mixed and s.eco_active and not enabled
+                and s.eco_mode == ECO_MODE_FULL_GREEN
+            ):
+                # This variant ignores a simultaneous mode change and disable.
+                # Still attempt Off if the intermediate write loses its reply.
+                try:
+                    await self.async_send("s_ecos", {"esm": 0, "ese": 1, "esp": percent})
+                finally:
+                    await self.async_send("s_ecos", target)
+            else:
+                await self.async_send("s_ecos", target)
 
     # -- update loop -------------------------------------------------------
 
@@ -493,9 +572,8 @@ def _apply_g_ecos(s: WallboxState, r: Any) -> None:
     esp = _to_int(r.get("esp"))
     if esp is not None:
         s.eco_percent = esp
-    ese = r.get("ese")
-    if ese is not None:
-        s.eco_enabled = bool(int(ese))
+    ese = _to_int(r.get("ese"))
+    s.eco_enabled = bool(ese) if ese is not None else None
 
 
 def _apply_g_psh(s: WallboxState, r: Any) -> None:
