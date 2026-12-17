@@ -48,6 +48,8 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+AUTO_LOCK_TIMEOUTS = "_auto_lock_timeouts"
+
 # Number of consecutive failed polls before we surface "unavailable" to HA.
 # At fast-poll=10s this is ~30s of tolerated outage before entities flip.
 _FAILURE_TOLERANCE = 2
@@ -166,6 +168,21 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
             name=f"{DOMAIN} {self.address}",
             update_interval=timedelta(seconds=self._interval_idle),
         )
+
+        # Zero is the only value the scalar firmware reports while disabled.
+        # Keep the last confirmed duration in memory across config entry reloads.
+        timeouts: dict[str, int] = hass.data[DOMAIN].setdefault(AUTO_LOCK_TIMEOUTS, {})
+        if entry.entry_id in timeouts:
+            self.state.auto_lock_scalar = True
+            self.state.auto_lock_time_s = timeouts[entry.entry_id]
+
+        def remember_timeout() -> None:
+            if self.state.auto_lock_scalar and self.state.auto_lock_time_s:
+                timeouts[entry.entry_id] = self.state.auto_lock_time_s
+            else:
+                timeouts.pop(entry.entry_id, None)
+
+        entry.async_on_unload(remember_timeout)
 
     # -- public helpers ----------------------------------------------------
 
@@ -474,6 +491,8 @@ async def _poll_settings(
 
 
 def _apply_g_alo(s: WallboxState, r: Any) -> None:
+    if s.auto_lock_scalar and isinstance(r, (dict, bool)):
+        s.auto_lock_time_s = None
     if isinstance(r, dict):
         s.auto_lock_scalar = False
         en = r.get("enabled")
