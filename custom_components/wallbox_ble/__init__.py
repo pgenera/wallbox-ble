@@ -9,7 +9,7 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN
-from .coordinator import WallboxBleCoordinator
+from .coordinator import AUTO_LOCK_TIMEOUTS, WallboxBleCoordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -64,6 +64,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Called when the config entry is removed permanently."""
+    hass.data.get(DOMAIN, {}).get(AUTO_LOCK_TIMEOUTS, {}).pop(entry.entry_id, None)
     clients: dict = hass.data.get(DOMAIN, {}).get(CLIENTS_KEY, {})
     address = entry.unique_id or entry.data.get("address")
     client = clients.pop(address, None) if address else None

@@ -48,6 +48,8 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+AUTO_LOCK_TIMEOUTS = "_auto_lock_timeouts"
+
 # Number of consecutive failed polls before we surface "unavailable" to HA.
 # At fast-poll=10s this is ~30s of tolerated outage before entities flip.
 _FAILURE_TOLERANCE = 2
@@ -111,6 +113,7 @@ class WallboxState:
     # settings
     auto_lock_enabled: bool | None = None
     auto_lock_time_s: int | None = None
+    auto_lock_scalar: bool = False
     eco_mode: int | None = None
     eco_percent: int | None = None
     eco_enabled: bool | None = None
@@ -165,6 +168,21 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
             name=f"{DOMAIN} {self.address}",
             update_interval=timedelta(seconds=self._interval_idle),
         )
+
+        # Zero is the only value the scalar firmware reports while disabled.
+        # Keep the last confirmed duration in memory across config entry reloads.
+        timeouts: dict[str, int] = hass.data[DOMAIN].setdefault(AUTO_LOCK_TIMEOUTS, {})
+        if entry.entry_id in timeouts:
+            self.state.auto_lock_scalar = True
+            self.state.auto_lock_time_s = timeouts[entry.entry_id]
+
+        def remember_timeout() -> None:
+            if self.state.auto_lock_scalar and self.state.auto_lock_time_s:
+                timeouts[entry.entry_id] = self.state.auto_lock_time_s
+            else:
+                timeouts.pop(entry.entry_id, None)
+
+        entry.async_on_unload(remember_timeout)
 
     # -- public helpers ----------------------------------------------------
 
@@ -473,15 +491,25 @@ async def _poll_settings(
 
 
 def _apply_g_alo(s: WallboxState, r: Any) -> None:
+    if s.auto_lock_scalar and isinstance(r, (dict, bool)):
+        s.auto_lock_time_s = None
     if isinstance(r, dict):
+        s.auto_lock_scalar = False
         en = r.get("enabled")
         if en is not None:
             s.auto_lock_enabled = bool(int(en))
         t = _to_int(r.get("time"))
         if t is not None:
             s.auto_lock_time_s = t
-    elif isinstance(r, (int, bool)):
-        s.auto_lock_enabled = bool(int(r))
+    elif isinstance(r, bool):
+        s.auto_lock_scalar = False
+        s.auto_lock_enabled = r
+    elif isinstance(r, int) and r >= 0:
+        s.auto_lock_scalar = True
+        s.auto_lock_enabled = r > 0
+        # Zero disables auto-lock. Keep the last positive duration for re-enabling.
+        if r:
+            s.auto_lock_time_s = r
 
 
 def _apply_g_ecos(s: WallboxState, r: Any) -> None:
