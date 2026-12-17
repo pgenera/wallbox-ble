@@ -160,9 +160,13 @@ class AutoLockSwitch(WallboxBleEntity, SwitchEntity):
         return self.coordinator.state.auto_lock_enabled
 
     async def async_turn_on(self, **_: Any) -> None:
-        t = self.coordinator.state.auto_lock_time_s or 60
-        await self.coordinator.async_send("s_alo", {"enabled": 1, "time": t})
+        s = self.coordinator.state
+        timeout = s.auto_lock_time_s or 60
+        payload = timeout if s.auto_lock_scalar else {"enabled": 1, "time": timeout}
+        await self.coordinator.async_send("s_alo", payload)
 
     async def async_turn_off(self, **_: Any) -> None:
-        t = self.coordinator.state.auto_lock_time_s or 60
-        await self.coordinator.async_send("s_alo", {"enabled": 0, "time": t})
+        s = self.coordinator.state
+        timeout = s.auto_lock_time_s or 60
+        payload = 0 if s.auto_lock_scalar else {"enabled": 0, "time": timeout}
+        await self.coordinator.async_send("s_alo", payload)
