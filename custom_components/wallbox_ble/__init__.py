@@ -33,16 +33,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     clients: dict = domain_data.setdefault(CLIENTS_KEY, {})
 
     coordinator = WallboxBleCoordinator(hass, entry)
-    # Reuse an existing BLE client if we still hold one from a previous load —
-    # HA reloads us on every entity enable/disable, and reconnecting over a
-    # proxy is slow enough to make entities flap unavailable. The client
-    # outlives the coordinator; we only disconnect in async_remove_entry.
-    cached = clients.get(coordinator.address)
+    # The cache only owns clients between unload and setup. A reconnect
+    # during normal operation can replace the coordinator's client.
+    cached = clients.pop(coordinator.address, None)
     if cached is not None and cached.is_connected:
-        coordinator.client = cached
+        coordinator.attach_client(cached)
 
-    await coordinator.async_config_entry_first_refresh()
-    clients[coordinator.address] = coordinator.client
+    try:
+        await coordinator.async_config_entry_first_refresh()
+    except BaseException:
+        await coordinator.async_shutdown()
+        raise
 
     domain_data[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
@@ -55,16 +56,23 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         coordinator: WallboxBleCoordinator = hass.data[DOMAIN].pop(entry.entry_id)
-        # Drop our coordinator reference but keep the BLE client alive in the
-        # shared cache so a reload (e.g. after enabling a disabled entity)
-        # doesn't reconnect. Removal happens in async_remove_entry.
-        coordinator.detach_client()
+        client = coordinator.detach_client()
+        if client is not None and client.is_connected:
+            hass.data[DOMAIN][CLIENTS_KEY][coordinator.address] = client
     return unload_ok
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Called when the config entry is removed permanently."""
-    clients: dict = hass.data.get(DOMAIN, {}).get(CLIENTS_KEY, {})
+    await _async_disconnect_clients(hass, entry)
+
+
+async def _async_disconnect_clients(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    domain_data = hass.data.get(DOMAIN, {})
+    coordinator = domain_data.get(entry.entry_id)
+    if coordinator is not None:
+        await coordinator.async_release()
+    clients: dict = domain_data.get(CLIENTS_KEY, {})
     address = entry.unique_id or entry.data.get("address")
     client = clients.pop(address, None) if address else None
     if client is not None:
@@ -72,11 +80,6 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 
 async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    # Options (PIN, UUID overrides) genuinely require a reconnect — drop the
-    # cached client so the reload below sees a fresh connection.
-    clients: dict = hass.data.get(DOMAIN, {}).get(CLIENTS_KEY, {})
-    address = entry.unique_id or entry.data.get("address")
-    client = clients.pop(address, None) if address else None
-    if client is not None:
-        await client.disconnect()
+    # Do not let a reload reuse a connection authenticated with the old options.
+    await _async_disconnect_clients(hass, entry)
     await hass.config_entries.async_reload(entry.entry_id)
