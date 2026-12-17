@@ -218,7 +218,7 @@ class WallboxBleClient:
 
     def _dispatch(self, obj: dict) -> None:
         rid = obj.get("id")
-        if rid is None or rid not in self._pending:
+        if type(rid) is not int or rid not in self._pending:
             _LOGGER.debug("Unsolicited frame from %s: %s", self.address, obj)
             return
         pending = self._pending.pop(rid)
@@ -251,10 +251,11 @@ class WallboxBleClient:
         timeout: float = REQUEST_TIMEOUT,
     ) -> dict:
         """Send one BAPI command, await response by id. Returns response dict."""
-        if not self.is_connected or self._client is None or self._layout is None:
-            raise BleakError("not connected")
-
+        client = self._client
         async with self._lock, self._response_scope(met) as req_id:
+            # A queued command must not migrate to a new connection.
+            if not self.is_connected or self._client is not client or self._layout is None:
+                raise BleakError("not connected to the original client")
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[dict] = loop.create_future()
             self._pending[req_id] = _Pending(future=fut)
@@ -267,6 +268,11 @@ class WallboxBleClient:
                     response=not self._layout.write_without_response,
                 )
             except BleakError:
+                if not self.is_connected or self._client is not client or self._layout is None:
+                    # A disconnect can fail the future while the write is still in flight.
+                    if fut.done() and not fut.cancelled():
+                        fut.exception()
+                    raise
                 # Some Pulsar Plus radios require write-with-response — retry once.
                 if self._layout.write_without_response:
                     await self._client.write_gatt_char(

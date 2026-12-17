@@ -96,7 +96,15 @@ class ResponseParser:
         """Prefer the ordinary byte stream, including legitimate repeated chunks."""
         out = self._feed_raw(data)
         if out:
-            self._read_id = None
+            # A complete late reply is a frame boundary. Only restart pairing
+            # when no bytes of a subsequent frame have already been consumed.
+            if self._read_id is not None and not self._started and all(
+                type(obj.get("id")) is int and obj["id"] != self._read_id for obj in out
+            ):
+                self.reset(read_id=self._read_id)
+            else:
+                self._read_id = None
+            return out
         if self._read_id is None or not data:
             return out
 
@@ -119,9 +127,11 @@ class ResponseParser:
                 if (
                     isinstance(candidate, dict)
                     and type(candidate.get("id")) is int
-                    and candidate["id"] == self._read_id
                     and ("r" in candidate or "error" in candidate)
                 ):
+                    if candidate["id"] != self._read_id:
+                        self.reset(read_id=self._read_id)
+                        return []
                     self.reset()
                     return [candidate]
         return out
