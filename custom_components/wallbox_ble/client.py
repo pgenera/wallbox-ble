@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -217,7 +218,7 @@ class WallboxBleClient:
 
     def _dispatch(self, obj: dict) -> None:
         rid = obj.get("id")
-        if rid is None or rid not in self._pending:
+        if type(rid) is not int or rid not in self._pending:
             _LOGGER.debug("Unsolicited frame from %s: %s", self.address, obj)
             return
         pending = self._pending.pop(rid)
@@ -230,6 +231,18 @@ class WallboxBleClient:
                 pending.future.set_exception(exc)
             del self._pending[rid]
 
+    @asynccontextmanager
+    async def _response_scope(self, met: str) -> AsyncIterator[int]:
+        """Scope partial frames and the pending future to one serialized command."""
+        req_id = self._next_id
+        self._next_id = (req_id % 0x7FFFFFFF) + 1
+        self._parser.reset(read_id=req_id if met.startswith(("r_", "g_")) else None)
+        try:
+            yield req_id
+        finally:
+            self._pending.pop(req_id, None)
+            self._parser.reset()
+
     async def send(
         self,
         met: str,
@@ -238,13 +251,11 @@ class WallboxBleClient:
         timeout: float = REQUEST_TIMEOUT,
     ) -> dict:
         """Send one BAPI command, await response by id. Returns response dict."""
-        if not self.is_connected or self._client is None or self._layout is None:
-            raise BleakError("not connected")
-
-        async with self._lock:
-            req_id = self._next_id
-            self._next_id = (self._next_id % 0x7FFFFFFF) + 1
-
+        client = self._client
+        async with self._lock, self._response_scope(met) as req_id:
+            # A queued command must not migrate to a new connection.
+            if not self.is_connected or self._client is not client or self._layout is None:
+                raise BleakError("not connected to the original client")
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[dict] = loop.create_future()
             self._pending[req_id] = _Pending(future=fut)
@@ -257,6 +268,11 @@ class WallboxBleClient:
                     response=not self._layout.write_without_response,
                 )
             except BleakError:
+                if not self.is_connected or self._client is not client or self._layout is None:
+                    # A disconnect can fail the future while the write is still in flight.
+                    if fut.done() and not fut.cancelled():
+                        fut.exception()
+                    raise
                 # Some Pulsar Plus radios require write-with-response — retry once.
                 if self._layout.write_without_response:
                     await self._client.write_gatt_char(
@@ -265,13 +281,11 @@ class WallboxBleClient:
                         response=True,
                     )
                 else:
-                    self._pending.pop(req_id, None)
                     raise
 
             try:
                 resp = await asyncio.wait_for(fut, timeout)
             except asyncio.TimeoutError as exc:
-                self._pending.pop(req_id, None)
                 raise BleakError(f"timeout waiting for {met} (id={req_id})") from exc
 
         if "error" in resp:

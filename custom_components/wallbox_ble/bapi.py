@@ -78,12 +78,14 @@ class ResponseParser:
 
     def __init__(self) -> None:
         self._buf = bytearray()
-        self._depth = 0
-        self._in_string = False
-        self._escape = False
-        self._started = False
+        self._paired = bytearray()
+        self.reset()
 
-    def reset(self) -> None:
+    def reset(self, *, read_id: int | None = None) -> None:
+        """Start a clean frame. Only identified read requests may recover pairs."""
+        self._read_id = read_id
+        self._first: bytes | None = None
+        self._paired.clear()
         self._buf.clear()
         self._depth = 0
         self._in_string = False
@@ -91,7 +93,50 @@ class ResponseParser:
         self._started = False
 
     def feed(self, data: bytes) -> list[dict]:
-        """Append data; return any complete JSON objects parsed out."""
+        """Prefer the ordinary byte stream, including legitimate repeated chunks."""
+        out = self._feed_raw(data)
+        if out:
+            # A complete late reply is a frame boundary. Only restart pairing
+            # when no bytes of a subsequent frame have already been consumed.
+            if self._read_id is not None and not self._started and all(
+                type(obj.get("id")) is int and obj["id"] != self._read_id for obj in out
+            ):
+                self.reset(read_id=self._read_id)
+            else:
+                self._read_id = None
+            return out
+        if self._read_id is None or not data:
+            return out
+
+        # In parallel, track exactly A A B B ... from the start of this read.
+        # A mismatch rules out recovery for the entire request.
+        if len(self._paired) + len(data) > 16384:
+            self._read_id = None
+        elif self._first is None:
+            self._first = data
+        elif data != self._first:
+            self._read_id = None
+        else:
+            self._first = None
+            self._paired.extend(data)
+            if len(self._paired) > len(data) and data.rstrip().endswith(b"}"):
+                try:
+                    candidate = json.loads(self._paired.decode("utf-8"))
+                except (ValueError, RecursionError):
+                    return out  # A fragment can end at an inner closing brace.
+                if (
+                    isinstance(candidate, dict)
+                    and type(candidate.get("id")) is int
+                    and ("r" in candidate or "error" in candidate)
+                ):
+                    if candidate["id"] != self._read_id:
+                        self.reset(read_id=self._read_id)
+                        return []
+                    self.reset()
+                    return [candidate]
+        return out
+
+    def _feed_raw(self, data: bytes) -> list[dict]:
         out: list[dict] = []
         for byte in data:
             c = chr(byte)
