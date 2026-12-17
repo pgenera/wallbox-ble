@@ -1,11 +1,14 @@
 """Exercise entry reloads with a simulated BLE connection and Home Assistant installed."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
 pytest.importorskip("homeassistant")
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+
 from custom_components import wallbox_ble as integration
 from custom_components.wallbox_ble.client import WallboxBleClient
 from custom_components.wallbox_ble.coordinator import WallboxBleCoordinator, WallboxState
@@ -17,6 +20,8 @@ def coordinator(client):
     obj.state = WallboxState(connected=True)
     obj.client = client
     obj._released = False
+    obj._command_lock = asyncio.Lock()
+    obj._retired = False
     obj.async_update_listeners = Mock()
     obj.async_config_entry_first_refresh = AsyncMock()
     return obj
@@ -81,3 +86,92 @@ async def test_options_change_closes_active_connection(entry_setup):
     client.disconnect.assert_awaited_once()
     assert not cache
     hass.config_entries.async_reload.assert_awaited_once_with("entry")
+
+
+async def test_unload_drains_write_and_readback_before_handoff(entry_setup):
+    hass, entry, owner, cache, client = entry_setup
+    reading = asyncio.Event()
+    finish = asyncio.Event()
+    client.send = AsyncMock(return_value={"r": 1})
+
+    async def read(_):
+        reading.set()
+        await finish.wait()
+        return {"st": 4}
+
+    client.read = read
+    sending = asyncio.create_task(owner.async_send("w_cha", 2))
+    await asyncio.wait_for(reading.wait(), 1)
+    unloading = asyncio.create_task(integration.async_unload_entry(hass, entry))
+    await asyncio.sleep(0)
+    try:
+        assert not unloading.done()
+        assert owner.client is client and not cache
+    finally:
+        finish.set()
+        await sending
+        await unloading
+    assert cache["test"] is client
+    assert owner.released
+    with pytest.raises(RuntimeError, match="released"):
+        await owner.async_send("w_cha", 1)
+    client.send.assert_awaited_once()
+
+
+async def test_unload_waits_for_poll_and_transfers_its_new_client(entry_setup):
+    hass, entry, owner, cache, _ = entry_setup
+    polling = asyncio.Event()
+    finish = asyncio.Event()
+    replacement = Mock(is_connected=True)
+
+    async def poll():
+        polling.set()
+        await finish.wait()
+        owner.client = replacement
+        return True
+
+    owner._poll_once = poll
+    task = asyncio.create_task(owner._async_update_data())
+    await asyncio.wait_for(polling.wait(), 1)
+    unloading = asyncio.create_task(integration.async_unload_entry(hass, entry))
+    await asyncio.sleep(0)
+    finish.set()
+    await task
+    await unloading
+    assert owner.client is None
+    assert cache["test"] is replacement
+
+
+@pytest.mark.parametrize("stage", ["refresh", "platforms", "cancel", "rollback"])
+async def test_failed_setup_drops_connection_and_entry(entry_setup, stage):
+    hass, entry, _, cache, client = entry_setup
+    await integration.async_unload_entry(hass, entry)
+    new = coordinator(None)
+    error = asyncio.CancelledError() if stage == "cancel" else RuntimeError("failed")
+    if stage == "refresh":
+        new.async_config_entry_first_refresh.side_effect = error
+    else:
+        hass.config_entries.async_forward_entry_setups.side_effect = error
+    if stage == "rollback":
+        hass.config_entries.async_unload_platforms.side_effect = RuntimeError("unload failed")
+    with (
+        patch.object(integration, "WallboxBleCoordinator", return_value=new),
+        patch.object(DataUpdateCoordinator, "async_shutdown", new_callable=AsyncMock),
+        pytest.raises(type(error)),
+    ):
+        await integration.async_setup_entry(hass, entry)
+    assert "entry" not in hass.data[integration.DOMAIN]
+    assert not cache and new.client is None
+    assert client._on_disconnect is None
+    client.disconnect.assert_awaited_once()
+
+
+async def test_release_waits_for_active_command(entry_setup):
+    _, _, owner, _, client = entry_setup
+    async with owner._command_lock:
+        task = asyncio.create_task(owner.async_release())
+        await asyncio.sleep(0)
+        client.disconnect.assert_not_awaited()
+    await task
+    client.disconnect.assert_awaited_once()
+    assert owner.released and owner.client is None
