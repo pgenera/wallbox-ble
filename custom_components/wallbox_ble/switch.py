@@ -10,7 +10,6 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .bapi import W_CHA_START, W_CHA_STOP
 from .const import DOMAIN
 from .coordinator import WallboxBleCoordinator
 from .entity import WallboxBleEntity
@@ -41,13 +40,14 @@ class ChargeSwitch(WallboxBleEntity, SwitchEntity):
 
     @property
     def is_on(self) -> bool | None:
-        return self.coordinator.state.is_charging if self.coordinator.state.status_code is not None else None
+        s = self.coordinator.state
+        return s.charge_active if s.status_code is not None else None
 
     async def async_turn_on(self, **_: Any) -> None:
-        await self.coordinator.async_send("w_cha", W_CHA_START)
+        await self.coordinator.async_set_charge(True)
 
     async def async_turn_off(self, **_: Any) -> None:
-        await self.coordinator.async_send("w_cha", W_CHA_STOP)
+        await self.coordinator.async_set_charge(False)
 
 
 class EcoSmartSwitch(WallboxBleEntity, SwitchEntity):
