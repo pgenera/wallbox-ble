@@ -40,6 +40,7 @@
           "interval_idle": "Poll interval while idle (seconds)",
           "service_uuid": "GATT service UUID override",
           "write_char_uuid": "Write characteristic UUID override",
+          "eco_zero_is_mixed": "Eco Smart uses mode 0 for mixed solar and grid charging",
           "notify_char_uuid": "Notify characteristic UUID override"
         }
       }
