@@ -258,7 +258,8 @@ class WallboxBleClient:
                 )
             except BleakError:
                 # Some Pulsar Plus radios require write-with-response — retry once.
-                if self._layout.write_without_response:
+                # A failed write may already have toggled the charge session.
+                if self._layout.write_without_response and met != "w_cha":
                     await self._client.write_gatt_char(
                         self._layout.write_char,
                         frame_bytes,
