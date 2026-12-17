@@ -370,9 +370,17 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
     def _on_disconnect(self) -> None:
         self.state.connected = False
 
-    def detach_client(self) -> None:
-        """Drop the reference without disconnecting (used during reload)."""
-        self.client = None
+    def attach_client(self, client: WallboxBleClient) -> None:
+        """Take ownership of a connection from a previous coordinator."""
+        client.set_disconnect_callback(self._on_disconnect)
+        self.client = client
+
+    def detach_client(self) -> WallboxBleClient | None:
+        """Hand off the current connection without retaining the old coordinator."""
+        client, self.client = self.client, None
+        if client is not None:
+            client.set_disconnect_callback(None)
+        return client
 
     async def async_shutdown(self) -> None:  # type: ignore[override]
         if self.client is not None:
