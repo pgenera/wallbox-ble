@@ -6,6 +6,7 @@ from homeassistant.components.number import NumberDeviceClass, NumberEntity, Num
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE, UnitOfElectricCurrent, UnitOfTime
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -142,11 +143,21 @@ class AutoLockTime(WallboxBleEntity, NumberEntity):
         super().__init__(coordinator, "auto_lock_time")
 
     @property
+    def available(self) -> bool:
+        s = self.coordinator.state
+        return super().available and (not s.auto_lock_scalar or s.auto_lock_enabled is True)
+
+    @property
     def native_value(self) -> float | None:
         return self.coordinator.state.auto_lock_time_s
 
     async def async_set_native_value(self, value: float) -> None:
         s = self.coordinator.state
+        if s.auto_lock_scalar:
+            if not s.auto_lock_enabled:
+                raise HomeAssistantError("Enable auto-lock before setting its timeout")
+            await self.coordinator.async_send("s_alo", int(value))
+            return
         await self.coordinator.async_send(
             "s_alo",
             {"enabled": 1 if s.auto_lock_enabled else 0, "time": int(value)},
