@@ -56,6 +56,11 @@ _LOGGER = logging.getLogger(__name__)
 # At fast-poll=10s this is ~30s of tolerated outage before entities flip.
 _FAILURE_TOLERANCE = 2
 
+# Only read status after a toggle. A new explicit request can try again
+# after the guard expires and a fresh sample still permits the command.
+_CHARGE_CHECK_DELAYS = (0, 0.4, 1.0, 2.0, 3.0)
+_CHARGE_GUARD_SECONDS = {W_CHA_START: 20, W_CHA_STOP: 15}
+
 # Map a write op to the read method whose result reflects that write, so we
 # can verify "did the setting take effect" without polling everything.
 _READBACK_FOR_WRITE: dict[str, str | None] = {
@@ -157,6 +162,9 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.entry = entry
+        # The transport lock only covers one request. Keep a complete command
+        # and its readback together, including multi-step operations.
+        self._command_lock = asyncio.Lock()
         self.address: str = entry.unique_id or entry.data["address"]
         opts = entry.options
         self._pin: str = opts.get(CONF_PIN, entry.data.get(CONF_PIN, "")) or ""
@@ -173,8 +181,10 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
             opts.get(CONF_INTERVAL_IDLE, opts.get(CONF_SLOW_POLL, DEFAULT_INTERVAL_IDLE))
         )
         self.state = WallboxState(use_plus_status=opts.get(CONF_USE_PLUS_STATUS, False))
-        self._charge_lock = asyncio.Lock()
-        self._pending_charge: int | None = None
+        # A reload replaces the coordinator but must not reset an uncertain write.
+        self._charge_guards: dict[str, tuple[int, float]] = hass.data[DOMAIN].setdefault(
+            "_charge_guards", {}
+        )
         self.client: WallboxBleClient | None = None
         self._released = False  # True when the user has released the BLE link (phone-app mode)
         self._consecutive_failures = 0  # tolerate brief drops without flapping entities
@@ -218,50 +228,76 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
         await self.async_request_refresh()
 
     async def async_set_charge(self, enabled: bool) -> None:
-        """Serialize the status check and toggle on firmware with non-idempotent writes."""
+        """Check status, send at most one toggle and verify its effect."""
         command = W_CHA_START if enabled else W_CHA_STOP
         if not self.state.use_plus_status:
             await self.async_send("w_cha", command)
             return
 
-        async with self._charge_lock:
+        async with self._command_lock:
             if self.released:
                 raise HomeAssistantError("BLE link is released")
             client = await self._ensure_connected()
-            sample = await client.read("r_dat")
-            if not isinstance(sample, dict) or type(sample.get("st")) is not int:
-                raise HomeAssistantError("Missing or invalid charge status")
-            code = sample["st"]
-            if code not in (0, 1, 2, 3, 4, 6):
-                raise HomeAssistantError(f"Cannot toggle charging in status {code}")
-            if self.released or client is not self.client or not client.is_connected:
-                raise HomeAssistantError("BLE connection changed while checking charge status")
-            _apply_r_dat(self.state, sample)
-            self.async_update_listeners()
-            self._confirm_charge()
+            sample = await self._charge_sample(client)
             if self.state.charge_active == enabled:
+                if not enabled and not _matches_charge(sample, command):
+                    raise HomeAssistantError("Power reported despite inactive charge session")
                 return
             power = sample.get("cp")
-            if enabled and (code not in (3, 4) or type(power) not in (int, float) or power != 0):
+            if enabled and (
+                sample["st"] not in (3, 4) or type(power) not in (int, float) or power != 0
+            ):
                 raise HomeAssistantError("Cannot safely start without a paused or waiting car at 0 kW")
-            if self._pending_charge == command:
+
+            key = self.entry.entry_id
+            pending = self._charge_guards.get(key)
+            now = time.monotonic()
+            if pending and pending[0] == command and now < pending[1]:
                 raise HomeAssistantError("Previous charge command is still unconfirmed")
 
-            # Remember the attempt even if the acknowledgement is lost. A subsequent
-            # status confirming the change clears the guard, including during polling.
-            self._pending_charge = command
-            await self.async_send("w_cha", command)
-            self._confirm_charge()
+            self._charge_guards[key] = (command, now + _CHARGE_GUARD_SECONDS[command])
+            try:
+                await client.send("w_cha", command)
+                for delay in _CHARGE_CHECK_DELAYS:
+                    if delay:
+                        await asyncio.sleep(delay)
+                    try:
+                        sample = await self._charge_sample(client)
+                    except (WallboxProtocolError, BleakError, TimeoutError) as exc:
+                        raise HomeAssistantError("Charge command unconfirmed") from exc
+                    if _matches_charge(sample, command):
+                        return
+            except WallboxAuthError as exc:
+                raise ConfigEntryAuthFailed(str(exc)) from exc
+            raise HomeAssistantError("Charge command unconfirmed after status checks")
 
-    def _confirm_charge(self) -> None:
-        if (
-            self._pending_charge == W_CHA_START and self.state.status_code in (1, 2)
-        ) or (
-            self._pending_charge == W_CHA_STOP and self.state.status_code in (0, 3, 4, 6)
-        ):
-            self._pending_charge = None
+    async def _charge_sample(self, client: WallboxBleClient) -> dict:
+        """Use only the current connection and a fresh, known status code."""
+        sample = await client.read("r_dat")
+        if self.released or client is not self.client or not client.is_connected:
+            raise HomeAssistantError("BLE connection changed while checking charge status")
+        if not isinstance(sample, dict) or type(sample.get("st")) is not int:
+            raise HomeAssistantError("Missing or invalid charge status")
+        if sample["st"] not in (0, 1, 2, 3, 4, 6):
+            raise HomeAssistantError(f"Cannot toggle charging in status {sample['st']}")
+        _apply_r_dat(self.state, sample)
+        self._confirm_charge(sample)
+        self.async_update_listeners()
+        return sample
+
+    def _confirm_charge(self, sample: Any) -> None:
+        """Never acknowledge a command from a cached or malformed reading."""
+        key = self.entry.entry_id
+        pending = self._charge_guards.get(key)
+        if pending and self.state.use_plus_status and _matches_charge(sample, pending[0]):
+            self._charge_guards.pop(key, None)
 
     async def async_send(self, met: str, par: Any = None) -> dict:
+        """Serialize ordinary writes with other coordinator operations."""
+        async with self._command_lock:
+            return await self._async_send_locked(met, par)
+
+    async def _async_send_locked(self, met: str, par: Any = None) -> dict:
         """Send a write and read back the affected state inline so the UI
         reflects the change within ~1 BLE round-trip (no debounce wait)."""
         if self._released:
@@ -304,6 +340,10 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
     # -- update loop -------------------------------------------------------
 
     async def _async_update_data(self) -> WallboxState:
+        async with self._command_lock:
+            return await self._update_locked()
+
+    async def _update_locked(self) -> WallboxState:
         if self._released:
             # User has released the link for phone-app access; stay quiet.
             self.state.connected = False
@@ -365,7 +405,7 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
         try:
             r_dat = await client.read("r_dat")
             _apply_r_dat(self.state, r_dat)
-            self._confirm_charge()
+            self._confirm_charge(r_dat)
         except WallboxAuthError:
             raise
         except (WallboxProtocolError, BleakError, TimeoutError) as exc:
@@ -453,6 +493,18 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
 # ---------------------------------------------------------------------------
 # State application helpers (pure functions, easy to unit-test later)
 # ---------------------------------------------------------------------------
+
+def _matches_charge(sample: Any, command: int) -> bool:
+    """A stopped session must not still be reporting power."""
+    if not isinstance(sample, dict) or type(sample.get("st")) is not int:
+        return False
+    if command == W_CHA_START:
+        return sample["st"] in (1, 2)
+    power = sample.get("cp")
+    return sample["st"] in (0, 3, 4, 6) and (
+        power is None or (type(power) in (int, float) and power == 0)
+    )
+
 
 def _apply_r_dat(s: WallboxState, r: Any) -> None:
     if not isinstance(r, dict):
