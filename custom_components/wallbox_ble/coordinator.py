@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
@@ -137,6 +138,9 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
         self.entry = entry
+        # The transport lock only covers one request. Keep a complete command
+        # and its readback together, including multi-step operations.
+        self._command_lock = asyncio.Lock()
         self.address: str = entry.unique_id or entry.data["address"]
         opts = entry.options
         self._pin: str = opts.get(CONF_PIN, entry.data.get(CONF_PIN, "")) or ""
@@ -154,6 +158,7 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
         )
         self.state = WallboxState()
         self.client: WallboxBleClient | None = None
+        self._retired = False
         self._released = False  # True when the user has released the BLE link (phone-app mode)
         self._consecutive_failures = 0  # tolerate brief drops without flapping entities
         self._last_settings_refresh = 0.0  # monotonic timestamp of last full settings sweep
@@ -174,28 +179,30 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
 
     async def async_release(self) -> None:
         """User-initiated release of the BLE link so the phone app can connect."""
-        if self._released:
-            return
-        self._released = True
-        _LOGGER.info("Releasing BLE link to %s (phone-app mode)", self.address)
-        self.state.connected = False
-        if self.client is not None:
-            try:
-                await self.client.disconnect()
-            finally:
-                self.client = None
-        # Push an update so entities reflect unavailable state.
-        self.async_update_listeners()
+        async with self._command_lock:
+            if self._released:
+                return
+            self._released = True
+            self.state.connected = False
+            client = self._detach_client()
+            if client is not None:
+                await client.disconnect()
+            self.async_update_listeners()
 
     async def async_acquire(self) -> None:
-        """Resume polling + reconnect after a release."""
-        if not self._released:
-            return
-        _LOGGER.info("Reacquiring BLE link to %s", self.address)
-        self._released = False
+        """Resume polling unless this coordinator has handed off its client."""
+        async with self._command_lock:
+            if self._retired or not self._released:
+                return
+            self._released = False
         await self.async_request_refresh()
 
     async def async_send(self, met: str, par: Any = None) -> dict:
+        """Serialize ordinary writes with other coordinator operations."""
+        async with self._command_lock:
+            return await self._async_send_locked(met, par)
+
+    async def _async_send_locked(self, met: str, par: Any = None) -> dict:
         """Send a write and read back the affected state inline so the UI
         reflects the change within ~1 BLE round-trip (no debounce wait)."""
         if self._released:
@@ -238,6 +245,10 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
     # -- update loop -------------------------------------------------------
 
     async def _async_update_data(self) -> WallboxState:
+        async with self._command_lock:
+            return await self._update_locked()
+
+    async def _update_locked(self) -> WallboxState:
         if self._released:
             # User has released the link for phone-app access; stay quiet.
             self.state.connected = False
@@ -375,7 +386,13 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
         client.set_disconnect_callback(self._on_disconnect)
         self.client = client
 
-    def detach_client(self) -> WallboxBleClient | None:
+    async def async_retire(self) -> WallboxBleClient | None:
+        """Drain in-flight work before handing off the current connection."""
+        async with self._command_lock:
+            self._retired = self._released = True
+            return self._detach_client()
+
+    def _detach_client(self) -> WallboxBleClient | None:
         """Hand off the current connection without retaining the old coordinator."""
         client, self.client = self.client, None
         if client is not None:
@@ -383,12 +400,12 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
         return client
 
     async def async_shutdown(self) -> None:  # type: ignore[override]
-        if self.client is not None:
-            try:
-                await self.client.disconnect()
-            finally:
-                self.client = None
-        await super().async_shutdown()
+        client = await self.async_retire()
+        try:
+            if client is not None:
+                await client.disconnect()
+        finally:
+            await super().async_shutdown()
 
 
 # ---------------------------------------------------------------------------
