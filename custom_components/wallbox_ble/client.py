@@ -81,6 +81,10 @@ class WallboxBleClient:
     def address(self) -> str:
         return self._ble_device.address
 
+    def set_disconnect_callback(self, callback: Callable[[], None] | None) -> None:
+        """Route disconnect events to the current owner across entry reloads."""
+        self._on_disconnect = callback
+
     # -- lifecycle ---------------------------------------------------------
 
     async def connect(

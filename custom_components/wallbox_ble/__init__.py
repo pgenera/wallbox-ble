@@ -33,38 +33,53 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     clients: dict = domain_data.setdefault(CLIENTS_KEY, {})
 
     coordinator = WallboxBleCoordinator(hass, entry)
-    # Reuse an existing BLE client if we still hold one from a previous load —
-    # HA reloads us on every entity enable/disable, and reconnecting over a
-    # proxy is slow enough to make entities flap unavailable. The client
-    # outlives the coordinator; we only disconnect in async_remove_entry.
-    cached = clients.get(coordinator.address)
+    # The cache only owns clients between unload and setup. A reconnect
+    # during normal operation can replace the coordinator's client.
+    cached = clients.pop(coordinator.address, None)
     if cached is not None and cached.is_connected:
-        coordinator.client = cached
+        coordinator.attach_client(cached)
 
-    await coordinator.async_config_entry_first_refresh()
-    clients[coordinator.address] = coordinator.client
-
-    domain_data[entry.entry_id] = coordinator
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-
-    entry.async_on_unload(entry.add_update_listener(_async_options_updated))
+    try:
+        await coordinator.async_config_entry_first_refresh()
+        domain_data[entry.entry_id] = coordinator
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        entry.async_on_unload(entry.add_update_listener(_async_options_updated))
+    except BaseException:
+        # Platform setup can fail or be cancelled after the first refresh.
+        try:
+            if domain_data.get(entry.entry_id) is coordinator:
+                await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+        except Exception:
+            _LOGGER.exception("Failed to unload partially set up platforms")
+        finally:
+            if domain_data.get(entry.entry_id) is coordinator:
+                domain_data.pop(entry.entry_id)
+            await coordinator.async_shutdown()
+        raise
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
-        coordinator: WallboxBleCoordinator = hass.data[DOMAIN].pop(entry.entry_id)
-        # Drop our coordinator reference but keep the BLE client alive in the
-        # shared cache so a reload (e.g. after enabling a disabled entity)
-        # doesn't reconnect. Removal happens in async_remove_entry.
-        coordinator.detach_client()
+        coordinator: WallboxBleCoordinator = hass.data[DOMAIN][entry.entry_id]
+        client = await coordinator.async_retire()
+        hass.data[DOMAIN].pop(entry.entry_id)
+        if client is not None and client.is_connected:
+            hass.data[DOMAIN][CLIENTS_KEY][coordinator.address] = client
     return unload_ok
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Called when the config entry is removed permanently."""
     clients: dict = hass.data.get(DOMAIN, {}).get(CLIENTS_KEY, {})
+    await _async_disconnect_clients(hass, entry, clients)
+
+
+async def _async_disconnect_clients(hass: HomeAssistant, entry: ConfigEntry, clients: dict) -> None:
+    coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if coordinator is not None:
+        await coordinator.async_release()
     address = entry.unique_id or entry.data.get("address")
     client = clients.pop(address, None) if address else None
     if client is not None:
@@ -72,11 +87,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 
 async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    # Options (PIN, UUID overrides) genuinely require a reconnect — drop the
-    # cached client so the reload below sees a fresh connection.
+    # Do not let a reload reuse a connection authenticated with the old options.
     clients: dict = hass.data.get(DOMAIN, {}).get(CLIENTS_KEY, {})
-    address = entry.unique_id or entry.data.get("address")
-    client = clients.pop(address, None) if address else None
-    if client is not None:
-        await client.disconnect()
+    await _async_disconnect_clients(hass, entry, clients)
     await hass.config_entries.async_reload(entry.entry_id)
