@@ -69,11 +69,7 @@ class EcoSmartPercent(WallboxBleEntity, NumberEntity):
         return self.coordinator.state.eco_percent
 
     async def async_set_native_value(self, value: float) -> None:
-        s = self.coordinator.state
-        mode = s.eco_mode if s.eco_mode is not None else 0
-        await self.coordinator.async_send(
-            "s_ecos", {"esm": mode, "ese": 1 if mode else 0, "esp": int(value)}
-        )
+        await self.coordinator.async_set_eco(percent=int(value))
 
 
 class HaloBrightness(WallboxBleEntity, NumberEntity):
