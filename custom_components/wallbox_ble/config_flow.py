@@ -19,6 +19,7 @@ from homeassistant.config_entries import (
 from homeassistant.const import CONF_ADDRESS
 
 from .const import (
+    CONF_USE_PLUS_STATUS,
     CONF_INTERVAL_CHARGING,
     CONF_INTERVAL_CONNECTED,
     CONF_INTERVAL_IDLE,
@@ -166,6 +167,9 @@ class WallboxBleOptionsFlow(OptionsFlow):
         schema = vol.Schema(
             {
                 vol.Optional(CONF_PIN, default=opts.get(CONF_PIN, "")): str,
+                vol.Optional(
+                    CONF_USE_PLUS_STATUS, default=opts.get(CONF_USE_PLUS_STATUS, False)
+                ): bool,
                 vol.Optional(
                     CONF_INTERVAL_CHARGING,
                     default=opts.get(CONF_INTERVAL_CHARGING, DEFAULT_INTERVAL_CHARGING),

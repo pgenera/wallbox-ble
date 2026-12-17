@@ -35,6 +35,7 @@
         "title": "Wallbox BLE options",
         "data": {
           "pin": "BLE PIN",
+          "use_plus_status": "Use Pulsar Plus status codes and guard charge toggles (1 charging, 2 waiting, 4 paused)",
           "interval_charging": "Poll interval while charging (seconds)",
           "interval_connected": "Poll interval while car connected (seconds)",
           "interval_idle": "Poll interval while idle (seconds)",
