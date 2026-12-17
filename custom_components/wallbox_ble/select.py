@@ -37,16 +37,11 @@ class EcoModeSelect(WallboxBleEntity, SelectEntity):
 
     @property
     def current_option(self) -> str | None:
-        m = self.coordinator.state.eco_mode
+        m = self.coordinator.state.eco_selection
         return ECO_MODE_LABELS.get(m) if m is not None else None
 
     async def async_select_option(self, option: str) -> None:
-        mode = self._reverse[option]
-        s = self.coordinator.state
-        await self.coordinator.async_send(
-            "s_ecos",
-            {"esm": mode, "ese": 1 if mode else 0, "esp": s.eco_percent or 100},
-        )
+        await self.coordinator.async_set_eco(selection=self._reverse[option])
 
 
 _HALO_LABELS = {0: "Default", 1: "Energy-aware"}
