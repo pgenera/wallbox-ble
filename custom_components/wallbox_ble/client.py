@@ -9,7 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -230,6 +231,18 @@ class WallboxBleClient:
                 pending.future.set_exception(exc)
             del self._pending[rid]
 
+    @asynccontextmanager
+    async def _response_scope(self, met: str) -> AsyncIterator[int]:
+        """Scope partial frames and the pending future to one serialized command."""
+        req_id = self._next_id
+        self._next_id = (req_id % 0x7FFFFFFF) + 1
+        self._parser.reset(read_id=req_id if met.startswith(("r_", "g_")) else None)
+        try:
+            yield req_id
+        finally:
+            self._pending.pop(req_id, None)
+            self._parser.reset()
+
     async def send(
         self,
         met: str,
@@ -241,10 +254,7 @@ class WallboxBleClient:
         if not self.is_connected or self._client is None or self._layout is None:
             raise BleakError("not connected")
 
-        async with self._lock:
-            req_id = self._next_id
-            self._next_id = (self._next_id % 0x7FFFFFFF) + 1
-
+        async with self._lock, self._response_scope(met) as req_id:
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[dict] = loop.create_future()
             self._pending[req_id] = _Pending(future=fut)
@@ -265,13 +275,11 @@ class WallboxBleClient:
                         response=True,
                     )
                 else:
-                    self._pending.pop(req_id, None)
                     raise
 
             try:
                 resp = await asyncio.wait_for(fut, timeout)
             except asyncio.TimeoutError as exc:
-                self._pending.pop(req_id, None)
                 raise BleakError(f"timeout waiting for {met} (id={req_id})") from exc
 
         if "error" in resp:
