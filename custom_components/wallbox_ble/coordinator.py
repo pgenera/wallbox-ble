@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
@@ -12,13 +13,15 @@ from bleak.exc import BleakError
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from bleak_retry_connector import close_stale_connections, establish_connection
 
 from .bapi import (
     GattLayout,
+    W_CHA_START,
+    W_CHA_STOP,
     is_car_connected,
     is_charging,
     is_locked_from_status,
@@ -31,6 +34,7 @@ from .client import (
 )
 from .const import (
     CONF_FAST_POLL,
+    CONF_USE_PLUS_STATUS,
     CONF_INTERVAL_CHARGING,
     CONF_INTERVAL_CONNECTED,
     CONF_INTERVAL_IDLE,
@@ -80,6 +84,8 @@ class WallboxState:
     connected: bool = False
     layout_name: str | None = None
 
+    use_plus_status: bool = False
+
     # r_dat
     status_code: int | None = None
     status: str = "Unknown"
@@ -125,11 +131,25 @@ class WallboxState:
 
     @property
     def is_charging(self) -> bool:
-        return is_charging(self.status_code, self.layout_name)
+        if self.use_plus_status:
+            return self.status_code == 1
+        return is_charging(self.status_code, self.status_layout)
 
     @property
     def car_connected(self) -> bool:
-        return is_car_connected(self.status_code, self.layout_name)
+        return is_car_connected(self.status_code, self.status_layout)
+
+    @property
+    def status_layout(self) -> str | None:
+        """Status encoding can differ from the physical GATT layout."""
+        return "pulsar_plus" if self.use_plus_status else self.layout_name
+
+    @property
+    def charge_active(self) -> bool:
+        """A session waiting for the car is still enabled."""
+        if self.use_plus_status:
+            return self.status_code in (1, 2)
+        return self.is_charging
 
 
 class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
@@ -152,7 +172,9 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
         self._interval_idle = int(
             opts.get(CONF_INTERVAL_IDLE, opts.get(CONF_SLOW_POLL, DEFAULT_INTERVAL_IDLE))
         )
-        self.state = WallboxState()
+        self.state = WallboxState(use_plus_status=opts.get(CONF_USE_PLUS_STATUS, False))
+        self._charge_lock = asyncio.Lock()
+        self._pending_charge: int | None = None
         self.client: WallboxBleClient | None = None
         self._released = False  # True when the user has released the BLE link (phone-app mode)
         self._consecutive_failures = 0  # tolerate brief drops without flapping entities
@@ -194,6 +216,50 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
         _LOGGER.info("Reacquiring BLE link to %s", self.address)
         self._released = False
         await self.async_request_refresh()
+
+    async def async_set_charge(self, enabled: bool) -> None:
+        """Serialize the status check and toggle on firmware with non-idempotent writes."""
+        command = W_CHA_START if enabled else W_CHA_STOP
+        if not self.state.use_plus_status:
+            await self.async_send("w_cha", command)
+            return
+
+        async with self._charge_lock:
+            if self.released:
+                raise HomeAssistantError("BLE link is released")
+            client = await self._ensure_connected()
+            sample = await client.read("r_dat")
+            if not isinstance(sample, dict) or type(sample.get("st")) is not int:
+                raise HomeAssistantError("Missing or invalid charge status")
+            code = sample["st"]
+            if code not in (0, 1, 2, 3, 4, 6):
+                raise HomeAssistantError(f"Cannot toggle charging in status {code}")
+            if self.released or client is not self.client or not client.is_connected:
+                raise HomeAssistantError("BLE connection changed while checking charge status")
+            _apply_r_dat(self.state, sample)
+            self.async_update_listeners()
+            self._confirm_charge()
+            if self.state.charge_active == enabled:
+                return
+            power = sample.get("cp")
+            if enabled and (code not in (3, 4) or type(power) not in (int, float) or power != 0):
+                raise HomeAssistantError("Cannot safely start without a paused or waiting car at 0 kW")
+            if self._pending_charge == command:
+                raise HomeAssistantError("Previous charge command is still unconfirmed")
+
+            # Remember the attempt even if the acknowledgement is lost. A subsequent
+            # status confirming the change clears the guard, including during polling.
+            self._pending_charge = command
+            await self.async_send("w_cha", command)
+            self._confirm_charge()
+
+    def _confirm_charge(self) -> None:
+        if (
+            self._pending_charge == W_CHA_START and self.state.status_code in (1, 2)
+        ) or (
+            self._pending_charge == W_CHA_STOP and self.state.status_code in (0, 3, 4, 6)
+        ):
+            self._pending_charge = None
 
     async def async_send(self, met: str, par: Any = None) -> dict:
         """Send a write and read back the affected state inline so the UI
@@ -299,6 +365,7 @@ class WallboxBleCoordinator(DataUpdateCoordinator[WallboxState]):
         try:
             r_dat = await client.read("r_dat")
             _apply_r_dat(self.state, r_dat)
+            self._confirm_charge()
         except WallboxAuthError:
             raise
         except (WallboxProtocolError, BleakError, TimeoutError) as exc:
@@ -393,10 +460,10 @@ def _apply_r_dat(s: WallboxState, r: Any) -> None:
     st = _to_int(r.get("st"))
     if st is not None:
         s.status_code = st
-        s.status = status_name(st, s.layout_name)
+        s.status = status_name(st, s.status_layout)
         # Some firmwares (notably Pulsar Plus) don't populate r_sta.lock_status;
         # derive lock state from status code when it indicates LOCKED.
-        from_st = is_locked_from_status(st, s.layout_name)
+        from_st = is_locked_from_status(st, s.status_layout)
         if from_st:
             s.locked = True
     s.charging_power_kw = _to_float(r.get("cp"))
@@ -433,7 +500,7 @@ def _apply_r_sta(s: WallboxState, r: Any) -> None:
     st = _to_int(r.get("charger_status"))
     if st is not None and s.status_code is None:
         s.status_code = st
-        s.status = status_name(st, s.layout_name)
+        s.status = status_name(st, s.status_layout)
     lock = r.get("lock_status")
     if lock is not None:
         s.locked = bool(int(lock))
